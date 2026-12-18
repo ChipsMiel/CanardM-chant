@@ -1,0 +1,82 @@
+name: Build EvilDuck S3 v2.0.0 (LOCALE FR)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installer arduino-cli et le core ESP32 3.3.13
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          sudo mv bin/arduino-cli /usr/local/bin/
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "Adafruit NeoPixel" "ESP Async WebServer" "Async TCP"
+
+      - name: Télécharger EvilDuck v2.0.0 et patcher LOCALE FR
+        run: |
+          curl -fsSL https://github.com/cifertech/EvilDuck/archive/refs/tags/v2.0.0.tar.gz -o v2.0.0.tar.gz
+          tar -xzf v2.0.0.tar.gz
+          cd EvilDuck-2.0.0/EvilDuckS3
+
+          # 1. Télécharger et nettoyer locale_fr.h
+          curl -fsSL https://raw.githubusercontent.com/SpacehuhnTech/WiFiDuck/master/atmega_duck/locale_fr.h -o locale/locale_fr.h
+          python3 -c '
+          import re
+          p = "locale/locale_fr.h"
+          s = open(p).read()
+          s = re.sub(r"static\s+hid_locale_t\s+locale_fr\s*\{.*?\};", "", s, flags=re.S)
+          open(p, "w").write(s)
+
+          p = "locale/locales.h"
+          s = open(p).read()
+          if "HAS_LOCALE_FR" not in s:
+              s = s.replace("extern hid_locale_t locale_fr;", "extern hid_locale_t locale_fr;\n#define HAS_LOCALE_FR 1")
+              open(p, "w").write(s)
+          '
+
+          # 2. Enregistrer locale_fr dans locales.cpp
+          cat << 'EOF' > locales.cpp
+          #include <Arduino.h>
+          #include "locale/locale_us.h"
+          #include "locale/locale_de.h"
+          #include "locale/locale_fr.h"
+
+          hid_locale_t locale_us = {
+            (uint8_t *)ascii_us, 128,
+            (uint8_t *)utf8_us, 0,
+            (uint8_t *)combinations_us, sizeof(combinations_us) / 8,
+          };
+
+          hid_locale_t locale_de = {
+            (uint8_t *)ascii_de, 128,
+            (uint8_t *)utf8_de, sizeof(utf8_de) / 6,
+            (uint8_t *)combinations_de, sizeof(combinations_de) / 8,
+          };
+
+          hid_locale_t locale_fr = {
+            (uint8_t *)ascii_fr, 128,
+            (uint8_t *)utf8_fr, sizeof(utf8_fr) / 6,
+            (uint8_t *)combinations_fr, sizeof(combinations_fr) / 8,
+          };
+          EOF
+
+      - name: Compiler le firmware
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashMode=dio,FlashSize=16M,PartitionScheme=default \
+            --output-dir ./out \
+            EvilDuck-2.0.0/EvilDuckS3
+
+      - name: Publier les binaires
+        uses: actions/upload-artifact@v4
+        with:
+          name: EvilDuckS3-FR-bin
+          path: |
+            ./out/EvilDuckS3.ino.bin
+            ./out/EvilDuckS3.ino.merged.bin
