@@ -7,67 +7,123 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ESP32_CORE_VERSION: "3.3.13"
     steps:
-      - name: Installer arduino-cli et le core ESP32 3.3.13
+      - name: Cache arduino-cli (core ESP32 + libs)
+        id: cache-arduino
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE_VERSION }}-v1
+          restore-keys: |
+            arduino-esp32-${{ env.ESP32_CORE_VERSION }}-
+
+      - name: Installer arduino-cli
         run: |
+          set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
           sudo mv bin/arduino-cli /usr/local/bin/
-          arduino-cli config init
+          arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+
+      - name: Installer le core ESP32 + libs (uniquement si pas en cache)
+        if: steps.cache-arduino.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli core install esp32:esp32@${{ env.ESP32_CORE_VERSION }}
           arduino-cli lib install "Adafruit NeoPixel" "ESP Async WebServer" "Async TCP"
+
+      - name: Figer les versions de libs installées (log de reproductibilité)
+        run: arduino-cli lib list
 
       - name: Télécharger EvilDuck v2.0.0 et patcher LOCALE FR
         run: |
+          set -euo pipefail
+
           curl -fsSL https://github.com/cifertech/EvilDuck/archive/refs/tags/v2.0.0.tar.gz -o v2.0.0.tar.gz
           tar -xzf v2.0.0.tar.gz
           cd EvilDuck-2.0.0/EvilDuckS3
 
-          # 1. Télécharger et nettoyer locale_fr.h
+          # --- Garde-fous : on vérifie l'arborescence réelle avant de patcher à l'aveugle ---
+          test -d locale                || { echo "::error::dossier locale/ introuvable"; exit 1; }
+          test -f locale/locales.h      || { echo "::error::locale/locales.h introuvable"; exit 1; }
+          test -f locale/usb_hid_keys.h || { echo "::error::locale/usb_hid_keys.h introuvable"; exit 1; }
+          test -f keyboard_locale.cpp   || { echo "::error::keyboard_locale.cpp introuvable"; exit 1; }
+
+          # --- Garde-fou clé (tiré de keyboard_locale.cpp) : la sélection "FR" n'existe QUE
+          #     derrière "#if defined(HAS_LOCALE_FR)". Si ce garde disparaissait d'une version
+          #     future, définir le symbole ne servirait à rien : on échoue bruyamment ici.
+          grep -q 'defined(HAS_LOCALE_FR)' keyboard_locale.cpp \
+            || { echo "::error::keyboard_locale.cpp ne contient plus le garde HAS_LOCALE_FR — patch à revoir"; exit 1; }
+
+          # --- 1. Récupérer locale_fr.h (WiFiDuck), nettoyer, et activer FR ---
           curl -fsSL https://raw.githubusercontent.com/SpacehuhnTech/WiFiDuck/master/atmega_duck/locale_fr.h -o locale/locale_fr.h
-          python3 -c '
-          import re
-          p = "locale/locale_fr.h"
-          s = open(p).read()
-          s = re.sub(r"static\s+hid_locale_t\s+locale_fr\s*\{.*?\};", "", s, flags=re.S)
-          open(p, "w").write(s)
 
-          p = "locale/locales.h"
-          s = open(p).read()
-          if "HAS_LOCALE_FR" not in s:
-              s = s.replace("extern hid_locale_t locale_fr;", "extern hid_locale_t locale_fr;\n#define HAS_LOCALE_FR 1")
-              open(p, "w").write(s)
-          '
+          python3 -I - << 'PYEOF'
+          import re, sys, pathlib
 
-          # 2. Enregistrer locale_fr dans locales.cpp
-          cat << 'EOF' > locales.cpp
-          #include <Arduino.h>
-          #include "locale/locale_us.h"
-          #include "locale/locale_de.h"
-          #include "locale/locale_fr.h"
+          p = pathlib.Path("locale/locale_fr.h")
+          s = p.read_text()
 
-          hid_locale_t locale_us = {
-            (uint8_t *)ascii_us, 128,
-            (uint8_t *)utf8_us, 0,
-            (uint8_t *)combinations_us, sizeof(combinations_us) / 8,
-          };
+          # a) retirer la déclaration statique du struct (redéfinie non-statique dans le .cpp des locales)
+          new_s, n = re.subn(r"static\s+hid_locale_t\s+locale_fr\s*\{.*?\};", "", s, flags=re.S)
+          if n == 0:
+              sys.exit("ERREUR: motif 'static hid_locale_t locale_fr {...};' introuvable dans locale_fr.h.")
 
-          hid_locale_t locale_de = {
-            (uint8_t *)ascii_de, 128,
-            (uint8_t *)utf8_de, sizeof(utf8_de) / 6,
-            (uint8_t *)combinations_de, sizeof(combinations_de) / 8,
-          };
+          # b) injecter HAS_LOCALE_FR DANS ce header (jamais dans un fichier partagé).
+          #    locale/locales.h déclare déjà l'extern locale_fr via '#if __has_include("locale_fr.h")',
+          #    mais ne définit PAS HAS_LOCALE_FR — or c'est le symbole testé par keyboard_locale.cpp
+          #    (setLocaleByName) pour exposer la sélection "FR".
+          if "#define HAS_LOCALE_FR" not in new_s:
+              new_s = new_s.replace("#pragma once", "#pragma once\n\n#define HAS_LOCALE_FR 1", 1)
 
-          hid_locale_t locale_fr = {
-            (uint8_t *)ascii_fr, 128,
-            (uint8_t *)utf8_fr, sizeof(utf8_fr) / 6,
-            (uint8_t *)combinations_fr, sizeof(combinations_fr) / 8,
-          };
-          EOF
+          p.write_text(new_s)
+          print("locale/locale_fr.h : nettoye + HAS_LOCALE_FR injecte.")
+          PYEOF
+
+          # --- 2. Repérer dynamiquement le .cpp qui DÉFINIT locale_de, puis y ajouter locale_fr ---
+          #     (on recopie à l'identique le modèle d'initialisation déjà utilisé par locale_de :
+          #      aucun ordre de champ n'est deviné.)
+          DEF_FILE=$(grep -rl "hid_locale_t locale_de" --include="*.cpp" . | head -n1 || true)
+          if [ -z "$DEF_FILE" ]; then
+            echo "::error::impossible de localiser le .cpp qui definit locale_de"; exit 1
+          fi
+          echo "Fichier de definition des locales detecte : $DEF_FILE"
+
+          python3 -I - "$DEF_FILE" << 'PYEOF'
+          import sys, pathlib
+
+          def_file = pathlib.Path(sys.argv[1])
+          s = def_file.read_text()
+
+          if "locale_fr" in s:
+              print(f"{def_file} : locale_fr deja present, rien a faire.")
+          else:
+              if '#include "locale/locale_fr.h"' not in s:
+                  lines = s.splitlines(keepends=True)
+                  inc = [i for i, l in enumerate(lines) if l.startswith("#include")]
+                  pos = (inc[-1] + 1) if inc else 0
+                  lines.insert(pos, '#include "locale/locale_fr.h"\n')
+                  s = "".join(lines)
+
+              s += (
+                  "\nhid_locale_t locale_fr = {\n"
+                  "  (uint8_t *)ascii_fr, 128,\n"
+                  "  (uint8_t *)utf8_fr, sizeof(utf8_fr) / 6,\n"
+                  "  (uint8_t *)combinations_fr, sizeof(combinations_fr) / 8,\n"
+                  "};\n"
+              )
+              def_file.write_text(s)
+              print(f"{def_file} : locale_fr ajoute.")
+          PYEOF
 
       - name: Compiler le firmware
         run: |
+          set -euo pipefail
           arduino-cli compile \
             --fqbn esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashMode=dio,FlashSize=16M,PartitionScheme=default \
             --output-dir ./out \
@@ -80,3 +136,4 @@ jobs:
           path: |
             ./out/EvilDuckS3.ino.bin
             ./out/EvilDuckS3.ino.merged.bin
+          if-no-files-found: error
